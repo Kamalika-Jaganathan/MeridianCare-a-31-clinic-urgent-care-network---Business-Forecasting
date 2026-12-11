@@ -1,0 +1,461 @@
+---
+title: "Business Forecasting — Final Exam"
+subtitle: "MeridianCare Urgent Care Network"
+author: "kamalika Jaganathan | Student ID: 00670093 | Section: SP26"
+date: 05/08/2026
+format:
+  pdf:
+    toc: true          # optional: adds a table of contents
+    number-sections: true
+    keep-md: true      # keeps intermediate markdown file
+    fig-width: 6       # controls figure size
+    fig-height: 4
+execute:
+  echo: true           # show code
+  warning: true        # show warnings
+  message: true        # show messages
+  
+editor: visual
+---
+
+# Introduction
+
+The MeridianCare_Visits.csv dataset contains 120 monthly observations spanning January 2015 through December 2024 which includes a full decade of operations across MeridianCare's 31-clinic network.
+
+### Setup & Data loading
+
+```{r}
+library(fpp3)
+library(patchwork)
+
+# Load data and convert Month to yearmonth format
+meridian <- read.csv("MeridianCare_Visits.csv") |>
+  mutate(Month = yearmonth(my(Month))) |>
+  as_tsibble(index = Month)
+
+glimpse(meridian)
+summary(meridian)
+```
+
+### Train / Holdout Split
+
+```{r}
+# Training: Jan 2015 – Dec 2023 (108 months)
+# Holdout:  Jan 2024 – Dec 2024 (12 months)
+train   <- meridian |> filter(year(Month) <= 2023)
+holdout <- meridian |> filter(year(Month) == 2024)
+
+cat("Training:", nrow(train), "obs | Holdout:", nrow(holdout), "obs\n")
+```
+
+The training set contains 108 observations (January 2015 through December 2023) and the holdout set contains 12 observations (all of 2024), confirming the correct split.
+
+### Q1 — Time Plot with Holiday Months Distinguished
+
+```{r}
+meridian |>
+  mutate(HolidayLabel = ifelse(HolidayWeek == 1, "Holiday Month", 
+                               "Regular Month")) |>
+  ggplot(aes(x = Month, y = Visits)) +
+  # Draw the full line first
+  geom_line(color = "grey60", linewidth = 0.6) +
+  # Overlay colored points so holiday months stand out clearly
+  geom_point(aes(color = HolidayLabel, size = HolidayLabel), alpha = 0.9) +
+  scale_color_manual(
+    values = c("Holiday Month" = "#E63946", "Regular Month" = "#457B9D"),
+    name   = NULL
+  ) +
+  scale_size_manual(
+    values = c("Holiday Month" = 3.5, "Regular Month" = 1.5),
+    name   = NULL
+  ) +
+  labs(
+    title    = "MeridianCare: Monthly Patient Visits (Jan 2015 – Dec 2024)",
+    subtitle = "Red filled circles = months containing a major US federal
+    holiday week",
+    y        = "Visits (thousands)",
+    x        = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+Holiday months (November, December, and January) cluster at the seasonal peaks of the series, consistently recording visits 3–6 thousand above the surrounding non-holiday months in the same winter period. The overall series shows a clear upward trend, rising from roughly 16–25 thousand visits per month in 2015 to approximately 25–33 thousand per month by 2024. Strong annual seasonality is also evident, with visits peaking every winter (December–January) and bottoming every summer (July–August).
+
+### Q2 — Correlation Matrix
+
+```{r}
+cor_matrix <- train |>
+  as_tibble() |>
+  select(Visits, StaffHours, Outreach, FluIndex, HolidayWeek) |>
+  cor() |>
+  round(3)
+
+cor_matrix
+
+# Extract pairwise correlations with Visits
+cor_visits <- data.frame(
+  Regressor   = c("StaffHours", "Outreach", "FluIndex"),
+  Correlation = c(
+    cor_matrix["Visits", "StaffHours"],
+    cor_matrix["Visits", "Outreach"],
+    cor_matrix["Visits", "FluIndex"]
+  )
+)
+knitr::kable(cor_visits, digits = 3,
+             caption = "Pearson Correlation with Visits (Training Data)")
+```
+
+Of the three candidate regressors, FluIndex has the strongest linear association with Visits at r = 0.778, which I read as evidence that influenza activity is tightly coupled with urgent care demand, when flu severity rises, patient volumes rise in near lock-step, which makes epidemiological sense because respiratory illness is a primary driver of urgent care visits.
+
+### Q3 — Pure ARIMA Model
+
+```{r}
+# Fit auto ARIMA on training data — no external regressors
+fit_arima <- train |>
+  model(ARIMA_auto = ARIMA(Visits))
+
+# Report selected model order and AICc
+fit_arima |> report()
+
+# Forecast on holdout (no regressors needed)
+fc_arima <- fit_arima |> forecast(h = 12)
+
+# Accuracy on holdout
+acc_arima <- accuracy(fc_arima, meridian)
+acc_arima |> select(.model, RMSE, MASE, MAE, ME)
+```
+
+**Results to report:**
+
+| Metric       | Value                               |
+|--------------|-------------------------------------|
+| Model order  | *ARIMA(2,0,2)(1,1,1)\[12\] w/drift* |
+| AICc         | 287.75                              |
+| Holdout RMSE | 0.6338658                           |
+| Holdout MASE | 0.4509522                           |
+
+The model uses two components to describe how last month's visit count relates to the current month. The non-seasonal part says that this month's visits depend on last month's value plus a correction for recent surprise deviations, the seasonal part does the same thing at a 12-month lag, so the model "remembers" what happened in the same month last year. The differencing steps strip out the steady upward drift in the data so the model can focus on what's left after accounting for trend.
+
+### Q4 — MASE Interpretation
+
+```{r}
+# Pull MASE from the accuracy table computed in Q3
+mase_val <- acc_arima |> pull(MASE)
+cat("Holdout MASE (pure ARIMA):", round(mase_val, 3), "\n")
+```
+
+**What MASE below 1 means for Dr. Jones:** A MASE below 1 means the model makes smaller errors on average than a simple seasonal naive benchmark, in plain terms, the model is earning its keep and provides genuinely useful information beyond just repeating last year's numbers.
+
+**What MASE above 1 means for Dr. Jones:** A MASE above 1 means the model is actually worse than the naive approach, the seasonal naive would have given her a more accurate forecast with far less effort, which would be a sign to rethink the modeling strategy before bringing it to the board.
+
+### Q5 — Dynamic Regression Model Comparison
+
+```{r}
+fit_dr <- train |>
+  model(
+    M1 = ARIMA(Visits ~ trend() + season() + StaffHours + Outreach +
+                 HolidayWeek),
+    M2 = ARIMA(Visits ~ trend() + season() + FluIndex + StaffHours +
+                 Outreach + HolidayWeek),
+    M3 = ARIMA(Visits ~ trend() + season() + FluIndex)
+  )
+
+aicc_table <- glance(fit_dr) |>
+  select(.model, AICc) |>
+  arrange(AICc)
+
+knitr::kable(aicc_table, digits = 2,
+             caption = "AICc Comparison of Dynamic Regression Candidates")
+
+aicc_vals  <- aicc_table |> pull(AICc)
+winner     <- aicc_table |> slice(1) |> pull(.model)
+best_aicc  <- aicc_vals[1]
+second_aicc <- aicc_vals[2]
+margin     <- round(second_aicc - best_aicc, 2)
+
+cat("Winner:", winner, "\n")
+cat("Best AICc:", round(best_aicc, 2), "\n")
+cat("Margin over second-best:", margin, "AICc units\n")
+```
+
+**Summary:** Model **M2** has the lowest AICc. The winning AICc is 225.71, with a margin of 47.16 AICc units over the second-best candidate. An AICc difference greater than 2 is generally considered meaningful evidence in favor of the lower model.
+
+### Q6 — Deployment Decision
+
+```{r}
+# Quick look at forecasting feasibility for each model
+# Key question: which regressors are available for Q1 2025 forecasting?
+
+# StaffHours: set 2 months in advance — AVAILABLE for Q1 2025 (budgeted
+#Dec 2024)
+# Outreach:   set 6 weeks in advance  — AVAILABLE for Jan 2025, likely 
+#for Feb-Mar too
+# FluIndex:   published ~3 weeks AFTER month closes — NOT available in advance
+# HolidayWeek: deterministic calendar flag — ALWAYS available
+
+cat("Regressors available for Q1 2025 forecasting:\n")
+cat("  StaffHours  : YES (budgeted 2 months ahead)\n")
+cat("  Outreach    : YES (set 6 weeks ahead)\n")
+cat("  FluIndex    : NO  (published 3 weeks after month closes)\n")
+cat("  HolidayWeek : YES (known from calendar)\n")
+```
+
+**Deployment Decision: M1**
+
+I would want to deploy **M1** (`Visits ~ trend() + season() + StaffHours + Outreach + HolidayWeek`) for the Q1 2025 forecast.
+
+The central operational constraint is data availability. Dr. Jones needs this forecast for a board meeting on the 15th of next month, which means we must generate forecasts for January, February, and March 2025, before those months have occurred. FluIndex is published approximately three weeks after each month closes, so it is fundamentally unavailable for a prospective forecast. Including FluIndex in a Q1 2025 forecast would require us to guess or impute its values, turning a data-driven model into a projection built on assumptions, which is precisely the opposite of what Dr. Jones asked for.
+
+M1 avoids this trap entirely: StaffHours is budgeted two months in advance (operations already has these numbers), Outreach is set six weeks ahead (marketing has already committed that spend), and HolidayWeek is a deterministic calendar flag. All of M1's regressors are *actually known* for January–March 2025 today, with no imputation needed.
+
+M3 uses FluIndex and therefore cannot be deployed. M2 also includes FluIndex, disqualifying it for the same reason. M1's AICc may be slightly higher than M2, but a model that can be run cleanly with real inputs is always preferable to a lower-AICc model that requires fabricated data. Dr. Jones needs a forecast she can defend to the board, and "I used real operational inputs" is a defense; "I guessed the flu index" is not.
+
+### Q7 — Coefficient Table for Deployed Model
+
+```{r}
+# Extract coefficients from M1
+tidy_m1 <- fit_dr |>
+  select(M1) |>
+  tidy()
+
+knitr::kable(tidy_m1, digits   = 4,
+             caption = "M1 Coefficient Table (Deployed Model)")
+```
+
+**Focus: StaffHours coefficient**
+
+-   **Sentence 1 (statistical):** The StaffHours coefficient of 0.1104 means that, holding all other regressors constant, each additional thousand scheduled clinical staff-hours in a month is associated with a change of 0.1104 thousand (Appox. 110) patient visits in that same month.
+
+-   **Sentence 2 (operational):** In practical terms, if operations adds 1,000 staff-hours to next month's schedule — roughly \$45,000 - \$55,000 dollars in labor costs, the model predicts visit volume shifts by 0.1104 thousand; a network manager can use this to sanity-check whether a proposed staffing increase is sized appropriately for the expected patient load.
+
+-   **Sentence 3 (causation caveat):** This coefficient almost certainly does not reflect true cause-and-effect: StaffHours is set reactively — operations tends to schedule more hours in months they already expect to be busy, so the positive association of 0.1104 may be reverse causation, with anticipated high demand driving the staffing level rather than the staffing level creating visits.
+
+### Q8 — Residual Diagnostics & Ljung-Box Test
+
+```{r}
+fit_dr |>
+  select(M1) |>
+  gg_tsresiduals() +
+  labs(title = "M1 Residual Diagnostics (Deployed Model)")
+
+lb_results <- augment(fit_dr) |>
+  features(.innov, ljung_box, lag = 12)
+
+lb_results
+
+# Pull M1 p-value specifically
+lb_m1 <- lb_results |> filter(.model == "M1") |> pull(lb_pvalue)
+cat("Ljung-Box p-value for M1:", round(lb_m1, 4), "\n")
+```
+
+The Ljung-Box test for M1 returns a p-value of 0.6998, which is well above 0.05, so we fail to reject the null hypothesis and conclude the residuals behave like white noise, no systematic autocorrelation remains after the model accounts for trend, seasonality, and the operational regressors. If the residuals were not white noise, the prediction intervals would be miscalibrated, likely too narrow which gives Dr. Jones false confidence in the forecast bounds and potentially leading to understaffing decisions based on interval widths that understate the true uncertainty. Additionally M2 (p = 0.076) and M3 (p = 0.022) both perform worse in this test. This further validates the choice of M1 as the deployed model, since it is the only one with indistinguishable white noise as the residuals.
+
+### Q9 — Five-Model Accuracy Comparison
+
+```{r}
+# Fit all five models on training data
+fit_all <- train |>
+  model(
+    MEAN    = MEAN(Visits),
+    SNAIVE  = SNAIVE(Visits),
+    TSLM    = TSLM(Visits ~ trend() + season()),
+    ARIMA   = ARIMA(Visits),
+    M1_DR   = ARIMA(Visits ~ trend() + season() + StaffHours + Outreach +
+                      HolidayWeek)
+  )
+
+# Forecast onto holdout
+# For M1_DR we need the holdout regressors; for others we use h = 12
+# fable handles this automatically when new_data is supplied
+fc_all <- fit_all |>
+  forecast(new_data = holdout)
+
+acc_all <- accuracy(fc_all, meridian) |>
+  select(.model, RMSE, MAE, MASE, ME) |>
+  arrange(MASE)
+
+knitr::kable(acc_all, digits = 3,
+             caption = "Holdout Accuracy — Five Models Sorted by MASE
+             (ascending)")
+
+rmse_snaive <- acc_all |> filter(.model == "SNAIVE") |> pull(RMSE)
+rmse_m1     <- acc_all |> filter(.model == "M1_DR")  |> pull(RMSE)
+
+pct_improvement <- (rmse_snaive - rmse_m1) / rmse_snaive * 100
+
+cat("RMSE — SNAIVE :", round(rmse_snaive, 3), "\n")
+cat("RMSE — M1_DR  :", round(rmse_m1, 3), "\n")
+cat("% improvement of M1_DR over SNAIVE:",
+    round(pct_improvement, 1), "%\n")
+cat("Computation: (", round(rmse_snaive, 3), "-", round(rmse_m1, 3), ") /",
+    round(rmse_snaive, 3), "× 100 =", round(pct_improvement, 1), "%\n")
+```
+
+### Q10 — Mean Error (ME) Direction
+
+```{r}
+me_m1 <- acc_all |> filter(.model == "M1_DR") |> pull(ME)
+cat("ME for M1_DR:", round(me_m1, 3), "\n")
+```
+
+**Sign interpretation:** A positive ME means the model systematically under-forecasts.
+
+**Why the COO of an urgent care network should care about the direction, not just RMSE:** In urgent care, the consequences of under-forecasting and over-forecasting are asymmetric: under-forecasting leads to understaffing, which causes waiting rooms to back up, patients to leave without being seen, and potential regulatory complaints, costs that are harder to recover from than the financial drag of a modest overstaff. If the ME is positive (systematic under-forecast), Dr. Jones should build in a safety buffer on top of the point forecast to protect patient throughput; if it is negative (over-forecast), she can be more confident the point forecast already has conservatism baked in and can avoid unnecessary labor spend.
+
+### Q11 — Overlay Plot: SNAIVE vs Deployed Model
+
+```{r}
+# Pull only SNAIVE and M1_DR forecasts
+fc_compare <- fc_all |>
+  filter(.model %in% c("SNAIVE", "M1_DR"))
+
+# Build overlay plot
+fc_compare |>
+  autoplot(holdout, level = NULL) +
+  autolayer(holdout, Visits, color = "black", linewidth = 1.2) +
+  scale_color_manual(
+    values = c("SNAIVE" = "#F4A261", "M1_DR" = "#2A9D8F"),
+    labels = c("SNAIVE" = "Seasonal Naïve", "M1_DR" = "M1 Dynamic
+               Regression"),
+    name   = "Model"
+  ) +
+  labs(
+    title    = "2024 Actual Visits vs. Forecasts: SNAIVE and M1 Dynamic
+    Regression",
+    subtitle = "Black line = actual; colored lines = point forecasts",
+    y = "Visits (thousands)",
+    x = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+The deployed M1 model most visibly outperforms SNAIVE in July–August 2024, where SNAIVE drops to roughly 23–24 thousand visits while M1 tracks the actual line of approximately 25–26 thousand far more closely, this is likely because M1 incorporates StaffHours and Outreach, which captured that summer's higher-than-usual operational activity, whereas SNAIVE blindly repeats the lower summer values from 2023.
+
+SNAIVE is closest to the deployed model in February–March 2024, where both forecasts nearly overlap with the actual line around 29–28 thousand visits, one plausible reason is that early-year visit patterns were very stable year-over-year in this network, so simply repeating last year's February–March values was already a strong forecast and the additional regressors in M1 offered little extra lift.
+
+### Q12 — Debugging the Junior Analyst's Code
+
+Below is the flawed code block, followed by three identified bugs.
+
+``` r
+# --- FLAWED CODE (do not run as-is) ---
+library(fpp3)
+mc <- read.csv("MeridianCare_Visits.csv") |>
+  mutate(Month = yearmonth(Month)) |>           
+  as_tsibble(index = Month)
+
+train <- mc |> filter(Month < yearmonth("2024 Jan"))
+test  <- mc |> filter(Month >= yearmonth("2024 Jan"))
+
+fit <- train |>
+  model(DR = ARIMA(Visits ~ Outreach + StaffHours + lag(FluIndex))) 
+
+report(fit)
+augment(fit) |> features(.resid, ljung_box, lag = 12, dof = 0)      
+
+future_x <- new_data(train, 12) |>
+  mutate(Outreach   = mean(train$Outreach),
+         StaffHours = mean(train$StaffHours))                          # BUG 3 (main)
+
+fc <- fit |> forecast(h = 12)   
+accuracy(fc, mc)
+```
+
+------------------------------------------------------------------------
+
+#### Bug 1 — Incorrect `yearmonth()` parsing
+
+**Quoted lines:**
+
+``` r
+mutate(Month = yearmonth(Month))
+```
+
+**What is wrong and the consequence:**\
+The raw CSV stores months as strings like `"Jan-15"` or `"Jan 2015"`. Passing this directly to `yearmonth()` without first parsing it through `lubridate::my()` will either throw a parsing error or silently produce `NA` values for every row, destroying the entire time index.
+
+**Corrected version:**
+
+``` r
+mutate(Month = yearmonth(my(Month)))
+```
+
+------------------------------------------------------------------------
+
+#### Bug 2 — `lag(FluIndex)` inside an ARIMA formula is invalid
+
+**Quoted lines:**
+
+``` r
+model(DR = ARIMA(Visits ~ Outreach + StaffHours + lag(FluIndex)))
+```
+
+**What is wrong and the consequence:**\
+The `ARIMA()` function in fable does not accept `dplyr::lag()` inside the formula. This will cause a run-time error (or unpredictable behavior) because fable cannot interpret a lagged column expression in that context. Beyond the syntax issue, using `lag(FluIndex, 1)` would shift the series by one period, which changes the regressor's timing alignment and would require the analyst to supply a correspondingly lagged FluIndex when forecasting, a step the rest of the code ignores, compounding the error.
+
+**Corrected version:**\
+Either drop FluIndex entirely (if forecasting prospectively, since it is unavailable in advance), or pre-create the lagged column in the tsibble before modelling:
+
+``` r
+# Option A: remove FluIndex (operationally correct for prospective forecasting)
+model(DR = ARIMA(Visits ~ Outreach + StaffHours))
+
+# Option B: if a lagged version is truly desired for a research purpose,
+# create the column first:
+train <- train |> mutate(FluIndex_lag1 = lag(FluIndex, 1))
+model(DR = ARIMA(Visits ~ Outreach + StaffHours + FluIndex_lag1))
+```
+
+------------------------------------------------------------------------
+
+#### Bug 3 — `forecast(h = 12)` ignores `new_data`; FluIndex is missing from future scenarios
+
+**Quoted lines:**
+
+``` r
+future_x <- new_data(train, 12) |>
+  mutate(Outreach   = mean(train$Outreach),
+         StaffHours = mean(train$StaffHours))
+
+fc <- fit |> forecast(h = 12)
+accuracy(fc, mc)
+```
+
+**What is wrong and the consequence:**\
+There are two related problems here. First, the analyst constructs `future_x` with future values for Outreach and StaffHours but then never passes it to `forecast()` — using `h = 12` instead of `new_data = future_x`. This means the model silently ignores the regressor future values and forecasts incorrectly (or errors, depending on the fable version). Second, even if `new_data` were passed, `future_x` contains no column for FluIndex, yet the model was specified with FluIndex as a regressor, so the forecast call would error out with a missing-column complaint. Third, `accuracy(fc, mc)` evaluates against the full 120-row dataset rather than just the test split, which inflates apparent accuracy by mixing training-period fitted values with genuine out-of-sample errors.
+
+**Corrected version:**
+
+``` r
+future_x <- new_data(train, 12) |>
+  mutate(
+    Outreach   = mean(train$Outreach),
+    StaffHours = mean(train$StaffHours)
+    # FluIndex must also be supplied; use holdout actuals or a reasonable
+    #assumption
+    # FluIndex = mean(train$FluIndex)  # or holdout$FluIndex if available
+  )
+
+fc <- fit |> forecast(new_data = future_x)
+accuracy(fc, test)    # evaluate only on the held-out period
+```
+
+### Q13 — New Clinics in an Unfamiliar State
+
+MeridianCare is considering three new clinics in a state where it has zero historical data. Dynamic regression is the wrong tool for this problem for a fundamental reason: the model was estimated on 108 months of MeridianCare's own patient visits, staff scheduling behavior, and community outreach patterns as none of which exist for the new locations. There are no historical Visits values to fit, no StaffHours series that reflects how the new clinics will be run, and no Outreach history for those communities. Even if we could run the model, its coefficients would be extrapolations from a completely different operational context, and the uncertainty around any forecast would be so large as to be useless for a capital expenditure decision. In short, the model has no signal to work with.
+
+**Two recommended methods:**
+
+1.  **Analogy-based / market-sizing forecasting.** Identify existing MeridianCare clinics — or publicly available urgent care utilization data from comparable markets — in regions with similar population size, age distribution, income levels, and insurance penetration as the target state. Use those comparable markets as a baseline to project visit volumes for the new locations. This method fits the situation because it exploits structural similarity rather than historical time-series data from the target market itself.
+
+2.  **Scenario-based expert judgment (Delphi or structured elicitation).** Convene a small panel of MeridianCare's regional managers, the CEO, and possibly a healthcare consultant familiar with the target state, and elicit a range of volume estimates under optimistic, base, and pessimistic assumptions about market capture, ramp-up speed, and competitive landscape. This method is appropriate here because experienced practitioners hold implicit knowledge about clinic launch dynamics that no data model can access when entering a new market.
+
+**Combining the two into a single recommendation:**\
+Use the analogy-based estimate as the quantitative anchor, it provides a data-grounded central estimate with a defensible methodology. Then overlay the expert elicitation to stress-test that anchor and identify where the target state's context differs meaningfully from the analogues (e.g., different payer mix, a dominant local competitor, or a state-specific regulatory environment). Present the CEO with a range: the analogy estimate as the base case, the expert panel's optimistic scenario as the upside, and the conservative expert scenario as the downside. A capital expenditure decision should be tested for viability across the whole range, not just the point estimate.
+
+# Code Attribution & Citations
+
+-   **Professor's reference script** — MeridianCare_starter.R
+-   **AI assistance** — Claude (Anthropic, claude.ai) <https://claude.ai/chat/9ba8afe0-1dbb-4b59-9620-8ed681048db2>
